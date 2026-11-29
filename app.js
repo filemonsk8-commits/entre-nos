@@ -288,6 +288,10 @@ function renderMessages() {
       body.append(image);
     } else if (data.type === "audio" && data.attachment?.url) {
       const audio = document.createElement("audio"); audio.controls = true; audio.preload = "metadata"; audio.src = data.attachment.url; audio.style.cssText = "display:block;max-width:100%;width:260px;margin:5px 0"; body.append(audio);
+    } else if (data.type === "video" && data.attachment?.url) {
+      const video = document.createElement("video"); video.controls = true; video.preload = "metadata"; video.src = data.attachment.url; video.style.cssText = "display:block;max-width:100%;max-height:360px;border-radius:12px;margin:5px 0"; body.append(video);
+    } else if (data.type === "document" && data.attachment?.url) {
+      const link = document.createElement("a"); link.href = data.attachment.url; link.target = "_blank"; link.rel = "noopener noreferrer"; link.textContent = "📎 " + (data.attachment.name || "Abrir documento"); link.style.cssText = "display:inline-block;padding:10px 12px;border-radius:10px;background:var(--panel2);margin:5px 0"; body.append(link);
     } else if (data.type === "letter" || data.type === "memory") {
       const note = document.createElement("div"); note.className = "special-note " + data.type;
       const heading = document.createElement("strong"); heading.textContent = data.type === "letter" ? "✉ Carta especial" : "♡ Nossa lembrança";
@@ -581,12 +585,15 @@ function setSendStatus(message, state = "info") {
 async function uploadAndSendMedia(file, kind) {
   if (!auth?.currentUser || !file) return;
   if (!navigator.onLine) { setSendStatus("Sem internet. Conecte-se para enviar o arquivo.", "warning"); return; }
-  const max = kind === "image" ? 8 * 1024 * 1024 : 15 * 1024 * 1024;
-  if (file.size > max) { alert(kind === "image" ? "A foto deve ter até 8 MB." : "O áudio deve ter até 15 MB."); return; }
+  const limits = { image: 8, audio: 15, video: 30, document: 20 };
+  const max = (limits[kind] || 15) * 1024 * 1024;
+  if (file.size > max) { alert("Este arquivo ultrapassa o limite de " + limits[kind] + " MB."); return; }
   const button = $("sendMediaPhoto"); if (button) button.disabled = true;
-  setSendStatus(kind === "image" ? "Enviando fotografia…" : "Enviando áudio…", "info");
+  const labels = { image:"fotografia", audio:"áudio", video:"vídeo", document:"documento" };
+  setSendStatus("Enviando " + (labels[kind] || "arquivo") + "…", "info");
   try {
-    const safeName = (file.name || (kind === "image" ? "fotografia.jpg" : "mensagem-de-voz.webm")).replace(/[^a-zA-Z0-9._-]/g, "_");
+    const fallbackNames = { image:"fotografia.jpg", audio:"mensagem-de-voz.webm", video:"video.mp4", document:"documento" };
+    const safeName = (file.name || fallbackNames[kind] || "arquivo").replace(/[^a-zA-Z0-9._-]/g, "_");
     const path = `conversation/${auth.currentUser.uid}/${Date.now()}-${safeName}`;
     const target = storageRef(storage, path);
     await uploadBytes(target, file, { contentType: file.type || (kind === "image" ? "image/jpeg" : "audio/webm") });
@@ -595,7 +602,7 @@ async function uploadAndSendMedia(file, kind) {
       type: kind, text: "", uid: auth.currentUser.uid, senderEmail: auth.currentUser.email || "",
       senderName: displayName(auth.currentUser.uid), attachment: { url, path, name: safeName, contentType: file.type || "" }, createdAt: serverTimestamp()
     });
-    setSendStatus(kind === "image" ? "Fotografia enviada." : "Áudio enviado.", "success");
+    setSendStatus((labels[kind] || "Arquivo") + " enviado.", "success");
   } catch (error) {
     console.warn("Falha ao enviar mídia:", error);
     setSendStatus("Não foi possível enviar. Verifique as regras do Firebase Storage.", "error");
@@ -606,6 +613,21 @@ $("sendMediaPhoto")?.addEventListener("click", () => $("mediaPhotoInput")?.click
 $("mediaPhotoInput")?.addEventListener("change", async event => {
   const file = event.target.files?.[0];
   if (file) await uploadAndSendMedia(file, "image");
+  event.target.value = "";
+});
+$("sendMediaVideo")?.addEventListener("click", () => $("mediaVideoInput")?.click());
+$("mediaVideoInput")?.addEventListener("change", async event => {
+  const file = event.target.files?.[0];
+  if (file) {
+    if (!file.type.startsWith("video/")) alert("Escolha um arquivo de vídeo.");
+    else await uploadAndSendMedia(file, "video");
+  }
+  event.target.value = "";
+});
+$("sendMediaDocument")?.addEventListener("click", () => $("mediaDocumentInput")?.click());
+$("mediaDocumentInput")?.addEventListener("change", async event => {
+  const file = event.target.files?.[0];
+  if (file) await uploadAndSendMedia(file, "document");
   event.target.value = "";
 });
 $("recordAudio")?.addEventListener("click", async () => {
