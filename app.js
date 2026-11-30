@@ -1,7 +1,7 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js";
 import { getAuth, signInWithEmailAndPassword, createUserWithEmailAndPassword, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-auth.js";
 import { getFirestore, collection, addDoc, query, orderBy, onSnapshot, serverTimestamp, doc, setDoc, updateDoc, deleteDoc } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-firestore.js";
-import { getStorage, ref as storageRef, uploadBytes, getDownloadURL } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-storage.js";
+import { getStorage, ref as storageRef, uploadBytesResumable, getDownloadURL } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-storage.js";
 import { getMessaging, getToken, onMessage, isSupported } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-messaging.js";
 import { firebaseConfig } from "./firebase-config.js";
 
@@ -588,25 +588,77 @@ async function uploadAndSendMedia(file, kind) {
   const limits = { image: 8, audio: 15, video: 30, document: 20 };
   const max = (limits[kind] || 15) * 1024 * 1024;
   if (file.size > max) { alert("Este arquivo ultrapassa o limite de " + limits[kind] + " MB."); return; }
-  const button = $("sendMediaPhoto"); if (button) button.disabled = true;
+
+  const toolbarButtons = [...document.querySelectorAll(".media-toolbar button")];
+  toolbarButtons.forEach(button => button.disabled = true);
   const labels = { image:"fotografia", audio:"áudio", video:"vídeo", document:"documento" };
-  setSendStatus("Enviando " + (labels[kind] || "arquivo") + "…", "info");
+  const label = labels[kind] || "arquivo";
+  let stage = "upload";
+  let uploadTask = null;
+  let timeoutId = null;
+  setSendStatus("Preparando " + label + "…", "info");
+
   try {
     const fallbackNames = { image:"fotografia.jpg", audio:"mensagem-de-voz.webm", video:"video.mp4", document:"documento" };
     const safeName = (file.name || fallbackNames[kind] || "arquivo").replace(/[^a-zA-Z0-9._-]/g, "_");
-    const path = `conversation/${auth.currentUser.uid}/${Date.now()}-${safeName}`;
+    const uid = auth.currentUser.uid;
+    const path = `conversation/${uid}/${Date.now()}-${safeName}`;
     const target = storageRef(storage, path);
-    await uploadBytes(target, file, { contentType: file.type || (kind === "image" ? "image/jpeg" : "audio/webm") });
-    const url = await getDownloadURL(target);
-    await addDoc(collection(db, "messages"), {
-      type: kind, text: "", uid: auth.currentUser.uid, senderEmail: auth.currentUser.email || "",
-      senderName: displayName(auth.currentUser.uid), attachment: { url, path, name: safeName, contentType: file.type || "" }, createdAt: serverTimestamp()
+    const metadata = { contentType: file.type || (kind === "image" ? "image/jpeg" : kind === "video" ? "video/mp4" : kind === "audio" ? "audio/webm" : "application/octet-stream") };
+
+    uploadTask = uploadBytesResumable(target, file, metadata);
+    await new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = (fn, value) => {
+        if (settled) return;
+        settled = true;
+        if (timeoutId) clearTimeout(timeoutId);
+        fn(value);
+      };
+      timeoutId = setTimeout(() => {
+        uploadTask.cancel();
+        finish(reject, new Error("O envio demorou mais de 2 minutos. Verifique a conexão e tente novamente."));
+      }, 120000);
+      uploadTask.on("state_changed", snapshot => {
+        const percent = snapshot.totalBytes ? Math.round(snapshot.bytesTransferred / snapshot.totalBytes * 100) : 0;
+        const mb = (snapshot.bytesTransferred / 1048576).toFixed(1);
+        const total = (snapshot.totalBytes / 1048576).toFixed(1);
+        setSendStatus("Enviando " + label + "… " + percent + "% (" + mb + "/" + total + " MB)", "info");
+      }, error => finish(reject, error), () => finish(resolve));
     });
-    setSendStatus((labels[kind] || "Arquivo") + " enviado.", "success");
+
+    stage = "url";
+    setSendStatus("Arquivo enviado. Preparando anexo…", "info");
+    const url = await getDownloadURL(uploadTask.snapshot.ref);
+
+    stage = "message";
+    await addDoc(collection(db, "messages"), {
+      type: kind, text: "", uid, senderEmail: auth.currentUser.email || "",
+      senderName: displayName(uid),
+      attachment: { url, path, name: safeName, contentType: file.type || "" },
+      createdAt: serverTimestamp()
+    });
+    setSendStatus((labels[kind] || "Arquivo") + " enviado e exibido na conversa.", "success");
   } catch (error) {
-    console.warn("Falha ao enviar mídia:", error);
-    setSendStatus("Não foi possível enviar. Verifique as regras do Firebase Storage.", "error");
-  } finally { if (button) button.disabled = false; }
+    console.warn("Falha ao enviar mídia (" + stage + "):", error);
+    const code = error?.code || "";
+    let message;
+    if (stage === "upload") {
+      message = code === "storage/unauthorized"
+        ? "O Firebase Storage recusou o acesso. As regras de armazenamento precisam permitir o envio para este usuário."
+        : code === "storage/canceled"
+          ? "Envio cancelado ou interrompido. Tente novamente com uma conexão estável."
+          : "Falha no upload" + (code ? " (" + code + ")" : "") + ": " + (error?.message || "verifique a conexão.");
+    } else if (stage === "url") {
+      message = "O arquivo chegou ao armazenamento, mas não foi possível gerar o link do anexo" + (code ? " (" + code + ")" : "") + ".";
+    } else {
+      message = "O arquivo foi enviado, mas o registro da mensagem foi recusado" + (code ? " (" + code + ")" : "") + ". Verifique as regras do Firestore.";
+    }
+    setSendStatus(message, "error");
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+    toolbarButtons.forEach(button => button.disabled = false);
+  }
 }
 
 $("sendMediaPhoto")?.addEventListener("click", () => $("mediaPhotoInput")?.click());
